@@ -11,16 +11,21 @@ import (
 	"time"
 )
 
-// Tuning constants — chosen to balance speed and reliability.
+// Tuning — lite settings for CTF targets.
 const (
-	workers     = 150                     // parallel probes; a bit gentler on old hosts
-	dialTimeout = 1000 * time.Millisecond // per-attempt connect timeout
-	retries     = 2                       // extra attempts for a port that looks closed
+	workers     = 150                     // max parallel probes
+	dialTimeout = 500 * time.Millisecond // per-attempt connect timeout
+	retries     = 0                      // extra attempts for a port that looks closed
 )
+
+// probesPerSec caps the send rate regardless of worker count (0 = unlimited).
+// It is a var (not a const) so that the 0 case doesn't hit a compile-time
+// division by zero.
+var probesPerSec = 300
 
 // tryConnect attempts one TCP connect. Returns true if the port is open.
 func tryConnect(target string, port int) bool {
-	address := fmt.Sprintf("%s:%d", target, port)
+	address := net.JoinHostPort(target, strconv.Itoa(port))
 	conn, err := net.DialTimeout("tcp", address, dialTimeout)
 	if err != nil {
 		return false
@@ -29,10 +34,7 @@ func tryConnect(target string, port int) bool {
 	return true
 }
 
-// worker probes each port from the jobs channel. A port that looks closed is
-// retried a few times before being given up, which catches transient failures
-// (dropped packets, momentary overload) and cuts down false negatives — the
-// reason a single-probe scan can miss an open port on a slow/old target.
+// worker probes each port from the jobs channel, retrying closed-looking ports.
 func worker(target string, jobs <-chan int, results chan<- int, wg *sync.WaitGroup) {
 	defer wg.Done()
 	for p := range jobs {
@@ -54,11 +56,18 @@ func main() {
 	target := os.Args[1]
 
 	start, end := 1, 1024 // defaults
+	var err error
 	if len(os.Args) >= 3 {
-		start, _ = strconv.Atoi(os.Args[2])
+		if start, err = strconv.Atoi(os.Args[2]); err != nil {
+			fmt.Fprintln(os.Stderr, "[!] Invalid start port.")
+			os.Exit(1)
+		}
 	}
 	if len(os.Args) >= 4 {
-		end, _ = strconv.Atoi(os.Args[3])
+		if end, err = strconv.Atoi(os.Args[3]); err != nil {
+			fmt.Fprintln(os.Stderr, "[!] Invalid end port.")
+			os.Exit(1)
+		}
 	}
 	if start < 1 || end > 65535 || start > end {
 		fmt.Fprintln(os.Stderr, "[!] Invalid port range.")
@@ -66,9 +75,10 @@ func main() {
 	}
 
 	// Progress goes to stderr so it doesn't pollute the port list on stdout.
-	fmt.Fprintf(os.Stderr, "[*] Scanning %s ports %d-%d ...\n", target, start, end)
+	fmt.Fprintf(os.Stderr, "[*] Scanning %s ports %d-%d (workers=%d, rate=%d/s) ...\n",
+		target, start, end, workers, probesPerSec)
 
-	jobs := make(chan int, 1000)
+	jobs := make(chan int)
 	results := make(chan int)
 	var openPorts []int
 
@@ -79,9 +89,18 @@ func main() {
 		go worker(target, jobs, results, &wg)
 	}
 
-	// --- Feed jobs ---
+	// --- Feed jobs (rate-limited) ---
 	go func() {
+		var tick <-chan time.Time
+		if probesPerSec > 0 {
+			t := time.NewTicker(time.Second / time.Duration(probesPerSec))
+			defer t.Stop()
+			tick = t.C
+		}
 		for p := start; p <= end; p++ {
+			if tick != nil {
+				<-tick
+			}
 			jobs <- p
 		}
 		close(jobs)

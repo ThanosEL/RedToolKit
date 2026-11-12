@@ -12,7 +12,7 @@ Usage:
 What it does, in order:
     0. Resolves the target if it's a domain (workspace keeps the readable name)
     1. Runs the fast Go port scanner to find OPEN ports (e.g. 22,80,443)
-    2. Runs nmap -sV ONLY on those open ports (much faster than scanning all)
+    2. Runs nmap -sV ONLY on those open ports (lite: -T3 -Pn, lower intensity)
     3. Creates (or reuses) a workspace named after the target IP
     4. Imports the nmap XML into the database, inside that workspace
     5. Sets RHOSTS = target (global) so the next modules have it ready
@@ -89,6 +89,8 @@ def fast_port_scan(target, full=False):
 
     print(f"[*] Fast port scan on {target} "
           f"({'full 1-65535' if full else 'ports 1-1024'}) ...")
+    if full:
+        print("    (rate-limited, full range takes a few minutes)")
 
     try:
         # stderr is inherited (so you see the Go progress live);
@@ -97,6 +99,8 @@ def fast_port_scan(target, full=False):
                               text=True, check=True)
     except subprocess.CalledProcessError as e:
         sys.exit(f"[!] Port scan failed (exit {e.returncode}).")
+    except KeyboardInterrupt:
+        sys.exit("\n[!] Interrupted during port scan.")
 
     ports = proc.stdout.strip()
     if not ports:
@@ -113,11 +117,16 @@ def run_nmap(target, xml_path, ports=None):
     which is much faster than scanning the whole range — this is the payoff of
     the fast Go pre-scan. Otherwise nmap uses its own defaults.
 
+    Lite flags:
+      -T3                     default timing, gentler than -T4
+      -Pn                     skip host discovery (we already know it's up)
+      --version-intensity 5   fewer probes per service than the default (7)
+
     nmap doesn't report a total, so instead of a percentage bar we animate a
     bar that sweeps back and forth while the scan runs, so you can see it's
     alive and how long it's taken.
     """
-    nmap_cmd = ["nmap", "-sV", "-T4"]
+    nmap_cmd = ["nmap", "-sV", "-T3", "-Pn", "--version-intensity", "5"]
     if ports:
         nmap_cmd += ["-p", ports]
     nmap_cmd += ["-oX", xml_path, target]
@@ -139,7 +148,7 @@ def run_nmap(target, xml_path, ports=None):
         except Exception as e:  # noqa: BLE001 - re-raised in main thread below
             result["error"] = e
 
-    t = threading.Thread(target=worker)
+    t = threading.Thread(target=worker, daemon=True)
     t.start()
 
     # nmap gives no total, so we animate a bar that sweeps back and forth
@@ -147,16 +156,19 @@ def run_nmap(target, xml_path, ports=None):
     width = 30          # how many "cells" the bar has
     pos = 0
     direction = 1
-    with tqdm(total=width, desc="    nmap scanning",
-              bar_format="{desc} [{elapsed}] |{bar}|",
-              leave=False) as bar:
-        while t.is_alive():
-            time.sleep(0.2)
-            pos += direction
-            if pos >= width or pos <= 0:
-                direction *= -1   # bounce back at the edges
-            bar.n = pos
-            bar.refresh()
+    try:
+        with tqdm(total=width, desc="    nmap scanning",
+                  bar_format="{desc} [{elapsed}] |{bar}|",
+                  leave=False) as bar:
+            while t.is_alive():
+                time.sleep(0.2)
+                pos += direction
+                if pos >= width or pos <= 0:
+                    direction *= -1   # bounce back at the edges
+                bar.n = pos
+                bar.refresh()
+    except KeyboardInterrupt:
+        sys.exit("\n[!] Interrupted during nmap scan.")
 
     t.join()
 
@@ -287,7 +299,7 @@ def main():
         xml_path = tmp.name
 
     try:
-        # Step 2: nmap -sV ONLY on the open ports (fast)
+        # Step 2: nmap -sV ONLY on the open ports (lite)
         run_nmap(ip, xml_path, ports=ports)
         # Steps 3-6: into Metasploit
         client = connect_msf()
