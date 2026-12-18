@@ -1,3 +1,8 @@
+Multi:
+  - post/multi/recon/local_exploit_suggester
+  - post/multi/gather/ssh_creds
+  - post/multi/gather/env
+
 linux:
   - post/linux/gather/enum_system        # kernel, distro, mounts, cron...
   - post/linux/gather/enum_configs       # service config files
@@ -20,6 +25,7 @@ windows:
   - post/windows/gather/enum_computers       # other machines seen
   - post/windows/gather/enum_proxy
   - post/windows/gather/tcpnetstat           # active connections
+  - post/windows/gather/gredential/gpp
 
   # ── credentials (need admin / SYSTEM) ──
   - post/windows/gather/credentials/credential_collector
@@ -41,6 +47,7 @@ windows:
   - post/windows/gather/enum_ad_user_comments  # passwords sometimes live here
   - post/windows/gather/bloodhound           # collects BloodHound data
   - post/windows/gather/resolve_sid
+
 
 osx:
   - post/osx/gather/enum_osx
