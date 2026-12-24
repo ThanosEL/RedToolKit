@@ -26,7 +26,24 @@ ssh:
 
 ldap:
   modules:
-    scanner/ldap/ldap_search
+    # gather/ldap_query is THE AD enum module (scanner/ldap/ldap_search doesn't
+    # exist). Each ACTION is a separate run. These need an anonymous bind, or
+    # creds via BIND_DN/BIND_PW in options. Most need read access to return data.
+    - module: gather/ldap_query
+      options: { ACTION: ENUM_DOMAIN }
+    - module: gather/ldap_query
+      options: { ACTION: ENUM_ACCOUNTS }                 # all domain users
+    - module: gather/ldap_query
+      options: { ACTION: ENUM_GROUPS }
+    - module: gather/ldap_query
+      options : { ACTION: ENUM_COMPUTERS }  
+    - module: gather/ldap_query
+      options: { ACTION: ENUM_USER_ASREP_ROASTABLE }     # AS-REP targets
+    - module: gather/ldap_query
+      options: { ACTION: ENUM_USER_SPNS_KERBEROAST }     # kerberoast targets
+    # Example with creds once you have them:
+    # - module: gather/ldap_query
+    #   options: { ACTION: ENUM_LAPS_PASSWORDS, BIND_DN: 'lab\user', BIND_PW: 'Passw0rd' }
 
 ftp:
   modules:
@@ -66,6 +83,3 @@ redis:
 winrm:
   modules:
     - scanner/winrm/winrm_auth_methods
-
-
-

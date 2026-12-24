@@ -9,3 +9,5 @@ __pycache__/
 
 payloads/
 .last_payload.json
+host_discovery
+live_hosts.txt

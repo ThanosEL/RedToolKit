@@ -7,7 +7,8 @@ separated by the `workspace` column, so many targets live in the same table.
 
 Strategy: REPLACE. Re-running enum for a workspace clears that workspace's old
 rows first, then inserts the fresh ones — always a clean current picture, no
-history, no duplicates. Other workspaces are untouched.
+history, no duplicates. Other workspaces are untouched. A single host can also
+be replaced on its own (clear_host_* ) without touching the rest of a workspace.
 
 All SQL lives here. enum.py and view.py just call these functions, so they
 never have to write SQL themselves.
@@ -81,12 +82,40 @@ def init_db():
 
 
 def clear_workspace(workspace):
-    """Deletes all rows for ONE workspace (the 'replace' strategy).
+    """Deletes all finding rows for ONE workspace (the 'replace' strategy).
 
     Only this workspace's rows are removed — other targets in the DB stay.
     """
     conn = connect()
     conn.execute("DELETE FROM findings WHERE workspace = ?", (workspace,))
+    conn.commit()
+    conn.close()
+
+
+def delete_workspace(workspace):
+    """Removes a workspace ENTIRELY: findings, services, and post findings.
+
+    Unlike clear_workspace (findings only), this wipes every trace of the
+    workspace from all tables — used by the viewer's delete button.
+    """
+    conn = connect()
+    conn.execute("DELETE FROM findings WHERE workspace = ?", (workspace,))
+    conn.execute("DELETE FROM services WHERE workspace = ?", (workspace,))
+    conn.execute("DELETE FROM post_findings WHERE workspace = ?", (workspace,))
+    conn.commit()
+    conn.close()
+
+
+def clear_host_findings(workspace, target):
+    """Deletes finding rows for ONE host in a workspace (per-host replace).
+
+    Lets enumerate.py re-run a single host (--host) without wiping the others.
+    """
+    conn = connect()
+    conn.execute(
+        "DELETE FROM findings WHERE workspace = ? AND target = ?",
+        (workspace, target),
+    )
     conn.commit()
     conn.close()
 
@@ -120,6 +149,17 @@ def clear_services(workspace):
     conn.close()
 
 
+def clear_host_services(workspace, target):
+    """Deletes service rows for ONE host in a workspace (per-host replace)."""
+    conn = connect()
+    conn.execute(
+        "DELETE FROM services WHERE workspace = ? AND target = ?",
+        (workspace, target),
+    )
+    conn.commit()
+    conn.close()
+
+
 def save_services(rows):
     """Inserts many service rows at once.
 
@@ -140,10 +180,10 @@ def save_services(rows):
 
 
 def get_services(workspace):
-    """Returns all services for a workspace, ordered by port."""
+    """Returns all services for a workspace, ordered by target then port."""
     conn = connect()
     cur = conn.execute(
-        "SELECT * FROM services WHERE workspace = ? ORDER BY port",
+        "SELECT * FROM services WHERE workspace = ? ORDER BY target, port",
         (workspace,),
     )
     rows = cur.fetchall()
@@ -152,10 +192,10 @@ def get_services(workspace):
 
 
 def get_findings(workspace):
-    """Returns all findings for a workspace, ordered by port then type."""
+    """Returns all findings for a workspace, ordered by target, port, type."""
     conn = connect()
     cur = conn.execute(
-        "SELECT * FROM findings WHERE workspace = ? ORDER BY port, finding_type",
+        "SELECT * FROM findings WHERE workspace = ? ORDER BY target, port, finding_type",
         (workspace,),
     )
     rows = cur.fetchall()
@@ -240,6 +280,6 @@ if __name__ == "__main__":
     if wss:
         print("Workspaces:")
         for w in wss:
-            print(f"  - {w['workspace']}: {w['n']} findings")
+            print(f"  - {w['workspace']}: {w['enum_n']} enum, {w['post_n']} post")
     else:
         print("No findings yet.")

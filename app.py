@@ -4,7 +4,7 @@ app.py — Flask web viewer for enumeration results.
 
 Read-only window into enum_results.db:
   /                      -> list of all workspaces (targets)
-  /workspace/<name>      -> that target's modules and their output
+  /workspace/<name>      -> that target's hosts, each with its ports + enumeration
 
 Run:
     python3 app.py
@@ -13,7 +13,7 @@ Run:
 This does NOT run scans or change anything — it only displays the database.
 """
 
-from flask import Flask, render_template_string, abort
+from flask import Flask, render_template_string, abort, redirect, url_for
 
 import db
 
@@ -49,30 +49,102 @@ def strip_noise(text):
 def classify(raw_output):
     """Classifies a module result from its output markers.
 
-    msf modules use [+] success/finding, [-] failure, [*] info, [!] warning.
-    - "found"  : has at least one [+]  -> it found something
-    - "failed" : has [-] and no [+]    -> it errored / found nothing useful
+    msf modules use [+] success/finding, [-] failure/empty, [*] info, [!] warn.
+    - "found"  : has at least one [+]              -> it found something
+    - "empty"  : [-] but clearly "no results"      -> ran fine, nothing to show
+    - "failed" : [-] that looks like a real error  -> login/connect/module error
     - "ok"     : ran, nothing notable
     """
     out = raw_output or ""
-    has_plus = "[+]" in out
-    has_minus = "[-]" in out
-    if has_plus:
+    if "[+]" in out:
         return "found"
-    if has_minus:
+    low = out.lower()
+    if "[-]" in out:
+        # Distinguish "ran but found nothing" from "actually broke".
+        empty_markers = ("no entries", "no results", "could not be found",
+                         "no entries could be found", "0 result")
+        error_markers = ("login failed", "unable to authenticate", "refused",
+                         "timed out", "timeout", "module error",
+                         "failed to load", "unknown command", "access_denied",
+                         "access denied", "unreachable", "no route")
+        if any(m in low for m in error_markers):
+            return "failed"
+        if any(m in low for m in empty_markers):
+            return "empty"
         return "failed"
     return "ok"
 
 
-def summarize(services, findings):
+def _ip_key(ip):
+    """Sort key: valid IPv4 numerically first, everything else after."""
+    parts = str(ip).split(".")
+    if len(parts) == 4 and all(p.isdigit() for p in parts):
+        return (0, tuple(int(p) for p in parts))
+    return (1, str(ip))
+
+
+def _host_role(ports):
+    """Best-effort role label from the open ports of a host."""
+    if 88 in ports and 389 in ports:
+        return "Domain Controller"
+    if 5985 in ports or 3389 in ports:
+        return "Windows host"
+    if 445 in ports or 139 in ports:
+        return "SMB host"
+    if 80 in ports or 443 in ports or 8080 in ports:
+        return "Web host"
+    return ""
+
+
+def group_by_host(services, findings):
+    """Groups services and findings per host, with a small per-host summary.
+
+    Returns a list of host dicts sorted by IP:
+        {host, role, services[], findings[], n_ports, n_enum, n_found, n_failed}
+    """
+    hosts = {}
+
+    def _bucket(h):
+        return hosts.setdefault(h, {"host": h, "services": [], "findings": []})
+
+    def _host_of(row):
+        # Rows may key the host as 'target' or 'host'; tolerate either.
+        return (row.get("target") or row.get("host") or "?")
+
+    for s in services:
+        _bucket(_host_of(s))["services"].append(s)
+    for f in findings:
+        _bucket(_host_of(f))["findings"].append(f)
+
+    result = []
+    for h in sorted(hosts, key=_ip_key):
+        entry = hosts[h]
+        ports = set()
+        for s in entry["services"]:
+            try:
+                ports.add(int(s["port"]))
+            except (TypeError, ValueError):
+                pass
+        entry["role"] = _host_role(ports)
+        entry["n_ports"] = len(entry["services"])
+        entry["n_enum"] = sum(1 for s in entry["services"] if s.get("enumerated"))
+        entry["n_found"] = sum(1 for f in entry["findings"] if f["status"] == "found")
+        entry["n_failed"] = sum(1 for f in entry["findings"] if f["status"] == "failed")
+        result.append(entry)
+    return result
+
+
+def summarize(hosts, services, findings):
     """Builds the small stats line for the top of a workspace page."""
-    ports = len(services)
-    enumerated = sum(1 for s in services if s["enumerated"])
-    modules = len(findings)
-    failed = sum(1 for f in findings if classify(f["raw_output"]) == "failed")
-    found = sum(1 for f in findings if classify(f["raw_output"]) == "found")
-    return {"ports": ports, "enumerated": enumerated,
-            "modules": modules, "found": found, "failed": failed}
+    return {
+        "hosts": len(hosts),
+        "ports": len(services),
+        "enumerated": sum(1 for s in services if s["enumerated"]),
+        "modules": len(findings),
+        "found": sum(1 for f in findings if f["status"] == "found"),
+        "failed": sum(1 for f in findings if f["status"] == "failed"),
+        "empty": sum(1 for f in findings if f["status"] == "empty"),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -151,7 +223,7 @@ BASE_CSS = """
   .search::placeholder { color: var(--muted); }
   .mono { font-family: 'JetBrains Mono', monospace; }
 
-  table.ports { width: 100%; border-collapse: collapse; margin-top: 10px; }
+  table.ports { width: 100%; border-collapse: collapse; margin-top: 4px; }
   table.ports th {
     text-align: left; font-size: 0.72rem; text-transform: uppercase;
     color: var(--muted); padding: 6px 8px; border-bottom: 1px solid var(--border);
@@ -171,7 +243,54 @@ BASE_CSS = """
   .status { font-size: 0.75rem; white-space: nowrap; text-transform: uppercase; letter-spacing: 0.5px; }
   .st-found { color: var(--accent); }
   .st-failed { color: #ff5f56; }
+  .st-empty { color: #c9a227; }
   .st-ok { color: var(--muted); }
+
+  html { scroll-behavior: smooth; }
+
+  /* Sticky host jump-nav */
+  .hostnav {
+    position: sticky; top: 0; z-index: 20;
+    display: flex; flex-wrap: wrap; gap: 8px;
+    margin: 4px 0 18px; padding: 10px 0;
+    background: var(--bg);
+    border-bottom: 1px solid var(--border);
+  }
+  .hostchip {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 5px 10px; border: 1px solid var(--border); border-radius: 4px;
+    background: #0a0e0c; color: var(--text); font-size: 0.82rem; white-space: nowrap;
+  }
+  .hostchip:hover { border-color: var(--accent); box-shadow: var(--glow); text-shadow: none; }
+  .chip-role { font-size: 0.62rem; color: var(--muted); text-transform: uppercase; }
+  .chip-found {
+    background: var(--accent); color: #080a0b; border-radius: 8px;
+    padding: 0 6px; font-size: 0.68rem; font-weight: 700;
+  }
+
+  /* Per-host grouping */
+  .host-block { margin: 26px 0; border-left: 2px solid var(--border); padding-left: 14px; scroll-margin-top: 64px; }
+  .host-title {
+    font-size: 1.05rem; color: var(--accent); margin: 0 0 6px;
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  }
+  .host-title::before { content: "\\25B8 "; opacity: 0.6; }
+  .role {
+    font-size: 0.68rem; background: var(--other); color: #080a0b;
+    padding: 2px 7px; border-radius: 3px; text-transform: uppercase; font-weight: 700;
+  }
+  .host-meta { font-size: 0.78rem; font-weight: 400; }
+  .host-block .finding { margin-left: 0; }
+
+  /* Workspace delete (trash) button */
+  .ws-right { display: inline-flex; align-items: center; gap: 14px; }
+  .del {
+    background: transparent; border: 1px solid var(--border); color: var(--muted);
+    border-radius: 3px; cursor: pointer; padding: 3px 9px; line-height: 1;
+    font-family: inherit; font-size: 0.95rem;
+  }
+  .del:hover { border-color: #ff5f56; color: #ff5f56; box-shadow: 0 0 6px rgba(255,95,86,0.3); }
+  .del:disabled { opacity: 0.4; cursor: default; }
 </style>
 """
 
@@ -181,16 +300,20 @@ INDEX_HTML = """
 <title>Enum Results</title>""" + BASE_CSS + """</head><body>
 <div class="wrap">
   <h1>Targets</h1>
-  <p class="muted">Pick a target to see its ports, enumeration and post-exploitation</p>
+  <p class="muted">Pick a target to see its hosts, ports, and enumeration</p>
 
   {% if workspaces %}
     {% for w in workspaces %}
-      <div class="card ws-row">
+      <div class="card ws-row" data-ws="{{ w['workspace'] }}">
         <div>
           <a href="/workspace/{{ w['workspace'] }}"><strong>{{ w['workspace'] }}</strong></a>
         </div>
-        <span class="muted">
-          {{ w['enum_n'] }} enum{% if w['post_n'] %} &middot; {{ w['post_n'] }} post{% endif %}
+        <span class="ws-right">
+          <span class="muted">
+            {{ w['enum_n'] }} enum{% if w['post_n'] %} &middot; {{ w['post_n'] }} post{% endif %}
+          </span>
+          <button class="del" title="Delete workspace"
+                  onclick="delWs('{{ w['workspace'] }}', this)">&#128465;</button>
         </span>
       </div>
     {% endfor %}
@@ -198,6 +321,28 @@ INDEX_HTML = """
     <div class="card">No results yet. Run <code>enumerate.py &lt;workspace&gt;</code> first.</div>
   {% endif %}
 </div>
+
+<script>
+async function delWs(name, btn) {
+  if (!confirm('Delete workspace "' + name + '"?\\nThis removes all its data and cannot be undone.')) return;
+  btn.disabled = true;
+  try {
+    const r = await fetch('/delete/' + encodeURIComponent(name), { method: 'POST' });
+    if (r.ok) {
+      const row = btn.closest('[data-ws]');
+      row.style.transition = 'opacity .2s';
+      row.style.opacity = '0';
+      setTimeout(function () { row.remove(); }, 200);
+    } else {
+      alert('Delete failed (' + r.status + ').');
+      btn.disabled = false;
+    }
+  } catch (e) {
+    alert('Delete failed: ' + e);
+    btn.disabled = false;
+  }
+}
+</script>
 </body></html>
 """
 
@@ -209,57 +354,80 @@ WORKSPACE_HTML = """
   <a class="back" href="/">&larr; all targets</a>
   <h1>{{ workspace }}</h1>
   <div class="stats">
+    <span><strong>{{ stats.hosts }}</strong> hosts</span>
     <span><strong>{{ stats.ports }}</strong> ports</span>
     <span><strong>{{ stats.enumerated }}</strong> enumerated</span>
     <span><strong>{{ stats.modules }}</strong> modules</span>
     <span class="s-found"><strong>{{ stats.found }}</strong> found</span>
+    {% if stats.empty %}<span><strong>{{ stats.empty }}</strong> empty</span>{% endif %}
     {% if stats.failed %}<span class="s-failed"><strong>{{ stats.failed }}</strong> failed</span>{% endif %}
   </div>
 
-  {% if services %}
-  <div class="card">
-    <strong>Open Ports</strong>
-    <span class="muted">({{ services|length }})</span>
-    <table class="ports">
-      <tr><th>Port</th><th>Service</th><th>Info</th><th>Enum</th></tr>
-      {% for s in services %}
-      <tr>
-        <td class="mono">{{ s['port'] }}/{{ s['proto'] }}</td>
-        <td>{{ s['name'] or '?' }}</td>
-        <td class="muted info">{{ s['info'] or '' }}</td>
-        <td>{% if s['enumerated'] %}<span class="dot on" title="enumerated">&#9679;</span>{% else %}<span class="dot off" title="not enumerated">&#9675;</span>{% endif %}</td>
-      </tr>
-      {% endfor %}
-    </table>
-    <p class="muted" style="margin:8px 0 0; font-size:0.8rem;">
-      &#9679; enumerated &nbsp; &#9675; not enumerated
-    </p>
-  </div>
-  {% endif %}
+  <p class="muted" style="margin:0 0 4px;">
+    {{ stats.hosts }} host(s) from discovery — click a host to jump to it.
+  </p>
 
-  <h2 style="font-size:1.1rem; margin:20px 0 4px;">Enumeration Results</h2>
-  <input class="search" id="search" placeholder="Filter results (service, module, or text)..."
+  <div class="hostnav">
+    {% for h in hosts %}
+      <a class="hostchip" href="#h-{{ h.host }}" title="{{ h.role or 'host' }}">
+        {{ h.host }}
+        {% if h.role %}<span class="chip-role">{{ h.role.split()[0] }}</span>{% endif %}
+        {% if h.n_found %}<span class="chip-found" title="{{ h.n_found }} found">{{ h.n_found }}</span>{% endif %}
+      </a>
+    {% endfor %}
+  </div>
+
+  <input class="search" id="search" placeholder="Filter (host, service, module, or text)..."
          onkeyup="filterCards()">
 
-  {% for f in findings %}
-    <div class="card finding"
-         data-text="{{ (f['service'] ~ ' ' ~ f['module'] ~ ' ' ~ f['port'] ~ ' ' ~ f['raw_output'])|lower }}">
-      <div class="ws-row">
-        <div>
-          <span class="badge" data-service="{{ f['service'] or '?' }}">{{ f['service'] or '?' }}</span>
-          <strong>{{ f['module'] }}</strong>
-          <span class="muted">@ {{ f['target'] }}:{{ f['port'] }}</span>
-        </div>
-        <span class="status st-{{ f['status'] }}">
-          {% if f['status'] == 'found' %}&#9679; found
-          {% elif f['status'] == 'failed' %}&#9679; failed
-          {% else %}&#9679; ok{% endif %}
+  {% for h in hosts %}
+    <div class="host-block" id="h-{{ h.host }}" data-host="{{ h.host }}">
+      <h2 class="host-title">
+        {{ h.host }}
+        {% if h.role %}<span class="role">{{ h.role }}</span>{% endif %}
+        <span class="muted host-meta">
+          {{ h.n_ports }} ports &middot; {{ h.n_enum }} enumerated{% if h.n_found %} &middot; {{ h.n_found }} found{% endif %}
         </span>
+      </h2>
+
+      {% if h.services %}
+      <div class="card">
+        <table class="ports">
+          <tr><th>Port</th><th>Service</th><th>Info</th><th>Enum</th></tr>
+          {% for s in h.services %}
+          <tr>
+            <td class="mono">{{ s['port'] }}/{{ s['proto'] }}</td>
+            <td>{{ s['name'] or '?' }}</td>
+            <td class="muted info">{{ s['info'] or '' }}</td>
+            <td>{% if s['enumerated'] %}<span class="dot on" title="enumerated">&#9679;</span>{% else %}<span class="dot off" title="not enumerated">&#9675;</span>{% endif %}</td>
+          </tr>
+          {% endfor %}
+        </table>
       </div>
-      <details>
-        <summary>output</summary>
-        <pre>{{ f['raw_output'] }}</pre>
-      </details>
+      {% endif %}
+
+      {% for f in h.findings %}
+        <div class="card finding"
+             data-text="{{ (h.host ~ ' ' ~ (f['service'] or '') ~ ' ' ~ f['module'] ~ ' ' ~ f['port'] ~ ' ' ~ f['raw_output'])|lower }}">
+          <div class="ws-row">
+            <div>
+              <span class="badge" data-service="{{ f['service'] or '?' }}">{{ f['service'] or '?' }}</span>
+              <strong>{{ f['module'] }}</strong>
+              <span class="muted">:{{ f['port'] }}</span>
+            </div>
+            <span class="status st-{{ f['status'] }}">
+              {% if f['status'] == 'found' %}&#9679; found
+              {% elif f['status'] == 'failed' %}&#9679; failed
+              {% elif f['status'] == 'empty' %}&#9679; empty
+              {% else %}&#9679; ok{% endif %}
+            </span>
+          </div>
+          <details>
+            <summary>output</summary>
+            <pre>{{ f['raw_output'] }}</pre>
+          </details>
+        </div>
+      {% endfor %}
     </div>
   {% endfor %}
 
@@ -280,6 +448,7 @@ WORKSPACE_HTML = """
         <span class="status st-{{ p['status'] }}">
           {% if p['status'] == 'found' %}&#9679; found
           {% elif p['status'] == 'failed' %}&#9679; failed
+          {% elif p['status'] == 'empty' %}&#9679; empty
           {% else %}&#9679; ok{% endif %}
         </span>
       </div>
@@ -305,11 +474,21 @@ document.querySelectorAll('[data-service]').forEach(el => {
   if (s && s !== '?') el.style.background = colorForService(s);
 });
 
+// Filter findings; hide a whole host block when nothing in it matches
+// (unless the host IP itself matches the query).
 function filterCards() {
   const q = document.getElementById('search').value.toLowerCase();
-  document.querySelectorAll('.finding').forEach(card => {
-    const text = card.getAttribute('data-text');
-    card.style.display = text.includes(q) ? '' : 'none';
+  document.querySelectorAll('.host-block').forEach(block => {
+    const host = (block.getAttribute('data-host') || '').toLowerCase();
+    const hostMatch = q === '' || host.includes(q);
+    let anyVisible = false;
+    block.querySelectorAll('.finding').forEach(card => {
+      const text = card.getAttribute('data-text') || '';
+      const show = hostMatch || text.includes(q);
+      card.style.display = show ? '' : 'none';
+      if (show) anyVisible = true;
+    });
+    block.style.display = (hostMatch || anyVisible) ? '' : 'none';
   });
 }
 </script>
@@ -327,6 +506,14 @@ def index():
     return render_template_string(INDEX_HTML, workspaces=workspaces)
 
 
+@app.route("/delete/<name>", methods=["POST"])
+def delete_workspace_route(name):
+    """Deletes a workspace entirely (findings, services, post). Called by the
+    trash button on the index page via fetch; returns 204 on success."""
+    db.delete_workspace(name)
+    return ("", 204)
+
+
 @app.route("/workspace/<name>")
 def workspace(name):
     findings = db.get_findings(name)
@@ -334,14 +521,19 @@ def workspace(name):
     post = db.get_post_findings(name)
     if not findings and not services and not post:
         abort(404)
+    # db returns sqlite3.Row objects (no .get()); convert to plain dicts so the
+    # grouping helpers can use .get() safely.
+    services = [dict(s) for s in services]
     # Attach a status to each finding so the template can badge it
     findings = [dict(f, status=classify(f["raw_output"])) for f in findings]
     # Clean post output of per-item progress spam before displaying
     post = [dict(p, raw_output=strip_noise(p["raw_output"]),
                  status=classify(p["raw_output"])) for p in post]
-    stats = summarize(services, findings)
+    # Group everything per host (from discovery) for a clearer picture
+    hosts = group_by_host(services, findings)
+    stats = summarize(hosts, services, findings)
     return render_template_string(
-        WORKSPACE_HTML, workspace=name, findings=findings,
+        WORKSPACE_HTML, workspace=name, hosts=hosts,
         services=services, stats=stats, post=post
     )
 
