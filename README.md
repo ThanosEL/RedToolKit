@@ -1,6 +1,6 @@
-# Metasploit RPC API — Automation
+# RedToolKit — Offensive automation toolkit (Metasploit-powered)
 
-A hands-on toolkit that drives the Metasploit Framework programmatically
+Toolkit that drives the Metasploit Framework programmatically
 (through its RPC API and CLI tools) to automate a full workflow: discovering
 live hosts on a network, finding open ports, enumerating services, generating a
 payload and catching the session, then running post-exploitation. Each tool does
