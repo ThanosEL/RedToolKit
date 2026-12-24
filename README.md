@@ -476,22 +476,6 @@ python3 db.py        # creates enum_results.db + tables, lists workspaces
 
 ---
 
-## Helper — resolve AD host names
-
-Once anonymous (or authenticated) LDAP read is available, tag the bare IPs in a
-workspace with their real AD computer names, so `hosts` shows `DC01 / WS01 / WS02`:
-
-```bash
-python3 resolve_names.py <workspace> <dc_ip> [<dc_ip> ...]
-python3 resolve_names.py lab 10.0.130.208 10.0.141.32     # both forest domains
-```
-
-It reads each DC's base DN from RootDSE, lists computers over LDAP, forward-
-resolves each `dNSHostName` against the DC's DNS (`dig`), and sets the name in MSF
-(`db.report_host`). Requires `ldapsearch` + `dig` on PATH.
-
----
-
 ## Exploit — Payload & Handler
 
 ```bash
@@ -609,34 +593,6 @@ sqlite3 enum_results.db "DELETE FROM findings WHERE workspace='old'; \
 
 ---
 
-## Appendix — AD lab: enabling anonymous LDAP (lab only)
-
-To practice LDAP enumeration without credentials, open anonymous read on a lab DC
-(**never in production** — it weakens the directory). Two parts:
-
-```powershell
-# 1. Allow anonymous LDAP operations (forest-wide; dsHeuristics 7th char = 2)
-$cfg = (Get-ADRootDSE).configurationNamingContext
-Set-ADObject -Identity "CN=Directory Service,CN=Windows NT,CN=Services,$cfg" `
-             -Replace @{dSHeuristics='0000002'}
-
-# 2. Grant ANONYMOUS LOGON read on the domain (applies live, no restart) — run
-#    per domain in a multi-domain forest:
-dsacls "DC=lab,DC=local"       /G "ANONYMOUS LOGON:GR" /I:T
-dsacls "DC=corp,DC=lab,DC=local" /G "ANONYMOUS LOGON:GR" /I:T
-```
-
-`dsacls` (a direct ACE on the anonymous SID) is more reliable than adding
-Anonymous Logon to *Pre-Windows 2000 Compatible Access*, which only takes effect
-after an `NTDS` restart. `AdminSDHolder`-protected accounts (Administrator,
-krbtgt, admins) won't be readable anonymously — that's expected. Verify:
-
-```bash
-ldapsearch -x -H ldap://10.0.130.208 -b "DC=lab,DC=local" "(objectClass=user)" sAMAccountName
-```
-
----
-
 ## Troubleshooting
 
 **PostgreSQL "connection refused"** — the versioned instance isn't running:
@@ -675,41 +631,3 @@ the planned modules before running.
 
 ---
 
-## Files
-
-```
-Discover
-  host_discovery.go  Concurrent TCP host sweep of a CIDR -> live_hosts.txt
-
-Scan
-  portscan.go        Fast concurrent Go port scanner (curated/full, tunable)
-  scan_import.py     Pipeline: portscan -> nmap -> Metasploit workspace (single or -iL)
-  smoke_test.py      RPC connection check
-
-Enumerate
-  enum_modules.yaml  Service -> auxiliary modules map (strings or module+options)
-  enumerate.py       Runs the mapped auxiliaries in parallel, stores clean output
-  db.py              SQLite storage layer (all SQL lives here)
-
-Exploit
-  payload_gen.py     Interactive msfvenom payload generator
-  handler.py         Starts a matching multi/handler for the last payload
-
-Post-exploit
-  post_modules.yaml  OS -> post modules map (edit to extend)
-  post_exploit.py    Lists sessions, runs the mapped post modules, stores output
-
-View / helpers
-  view.py            Terminal viewer
-  app.py             Flask web viewer (per-host grouping, roles, delete)
-  resolve_names.py   LDAP computer names -> DNS -> MSF host names
-
-requirements.txt     Python dependencies
-.env                 RPC credentials (NOT committed)
-.gitignore           Keeps secrets/binaries/data out of git
-```
-
-Flat directory on purpose — scripts import each other and read their configs /
-JSON next to them. Keep `.env`, `enum_results.db`, `portscan`, `host_discovery`,
-`live_hosts.txt`, `payloads/`, `*.rc`, `*.xml` and `.last_payload.json` out of git
-(`.gitignore`).
